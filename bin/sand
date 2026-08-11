@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# sand — CLI bridge into Grok Bot chats
+set -euo pipefail
+
+SAND_HOME="${SAND_HOME:-$HOME/.sand}"
+INBOX_DIR="${SAND_INBOX_DIR:-$SAND_HOME/inbox}"
+ARCHIVE_DIR="${SAND_ARCHIVE_DIR:-$SAND_HOME/archive}"
+AGENTS_FILE="${SAND_AGENTS_FILE:-$SAND_HOME/agents.json}"
+CACHE_DIR="${SAND_CACHE_DIR:-$SAND_HOME/cache}"
+DEFAULT_AGENT_ID="${SAND_AGENT_ID:-}"
+OPEN_URL="sand://app/v1/open"
+
+usage() {
+  cat <<'USAGE'
+sand — talk to Grok Bot agents from the terminal
+
+Send:
+  sand "do the thing"                 queue for default/active agent
+  sand --to <name|id|active> "…"      queue for a specific chat/agent
+  sand to <name|id> "…"               same
+  sand -                              prompt from stdin
+  sand --reply-to <msgId> "…"         ask agent to reply in-thread (e.g. t5u)
+  sand --open "…"                     also focus the Grok Bot app
+
+Inspect:
+  sand ls                             list chats/agents (from local catalog)
+  sand fetch [name|id] [-n 20]        show recent messages in that chat
+  sand status                         pending inbox + catalog sync age
+  sand --help
+
+Notes:
+  • Each agent is one 1:1 conversation today (that is the "chat").
+  • Sends are queued to ~/.sand/inbox and picked up about once a minute.
+  • ls/fetch read ~/.sand/agents.json + cache synced by the agent routine.
+USAGE
+}
+
+json_escape() {
+  python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()), end="")'
+}
+
+ensure_dirs() {
+  mkdir -p "$INBOX_DIR" "$ARCHIVE_DIR" "$CACHE_DIR"
+}
+
+resolve_agent() {
+  local query="$1"
+  python3 - "$AGENTS_FILE" "$query" "$DEFAULT_AGENT_ID" <<'PY'
+import json, sys, pathlib
+path, query, default_id = sys.argv[1], sys.argv[2], sys.argv[3]
+p = pathlib.Path(path)
+if not p.exists():
+    # fallback if catalog missing
+    q = (query or default_id or '099ca020-d7ee-4e49-b79e-25e98cb06f7c').strip()
+    print(q)
+    sys.exit(0)
+data = json.loads(p.read_text())
+agents = data.get('agents') or []
+q = (query or '').strip().lower()
+if not q or q in ('default', 'active'):
+    aid = data.get('activeAgentId') or default_id
+    if not aid:
+        for a in agents:
+            if a.get('active'):
+                aid = a['id']; break
+    if not aid and agents:
+        aid = agents[0]['id']
+    print(aid or '')
+    sys.exit(0 if aid else 2)
+
+# exact id
+for a in agents:
+    if a.get('id','').lower() == q:
+        print(a['id']); sys.exit(0)
+# exact name
+for a in agents:
+    if (a.get('name') or '').lower() == q:
+        print(a['id']); sys.exit(0)
+# alias
+for a in agents:
+    aliases = [x.lower() for x in (a.get('aliases') or [])]
+    if q in aliases:
+        print(a['id']); sys.exit(0)
+# unique substring on name/id
+hits=[]
+for a in agents:
+    name=(a.get('name') or '').lower()
+    if q in name or q in a.get('id','').lower():
+        hits.append(a)
+if len(hits)==1:
+    print(hits[0]['id']); sys.exit(0)
+if len(hits)>1:
+    print('ambiguous agent match:', file=sys.stderr)
+    for a in hits:
+        print(f"  {a['id']}  {a.get('name')}", file=sys.stderr)
+    sys.exit(3)
+print(f'no agent matching {query!r}', file=sys.stderr)
+sys.exit(2)
+PY
+}
+
+cmd_ls() {
+  ensure_dirs
+  if [[ ! -f "$AGENTS_FILE" ]]; then
+    echo "No catalog at $AGENTS_FILE yet. Wait for the next routine sync (~1 min), or ask the agent to sync." >&2
+    exit 1
+  fi
+  python3 - "$AGENTS_FILE" <<'PY'
+import json,sys,datetime
+data=json.loads(open(sys.argv[1]).read())
+print(f"synced {data.get('syncedAt','?')}  active {data.get('activeAgentId','?')[:8]}…")
+print()
+print(f"{'ACTIVE':6}  {'UNREAD':6}  {'ID':36}  NAME")
+for a in data.get('agents') or []:
+    active='*' if a.get('active') else ''
+    unread='' if a.get('unreadCount') in (None,0) else str(a.get('unreadCount'))
+    print(f"{active:6}  {unread:6}  {a.get('id',''):36}  {a.get('name','')}")
+PY
+}
+
+cmd_fetch() {
+  local query="${1:-active}"
+  local n="${2:-20}"
+  ensure_dirs
+  local aid
+  aid="$(resolve_agent "$query")"
+  local f="$CACHE_DIR/$aid/transcript-tail.json"
+  if [[ ! -f "$f" ]]; then
+    echo "No cached transcript for $aid at $f" >&2
+    echo "Wait for the next routine sync (~1 min)." >&2
+    exit 1
+  fi
+  python3 - "$f" "$n" <<'PY'
+import json,sys
+data=json.loads(open(sys.argv[1]).read())
+n=int(sys.argv[2])
+msgs=data.get('messages') or []
+print(f"{data.get('name')}  ({data.get('agentId')})")
+print(f"synced {data.get('syncedAt')}  showing last {min(n,len(msgs))} of {len(msgs)} cached")
+print('-'*60)
+for m in msgs[-n:]:
+    role=m.get('role','?')
+    mid=m.get('id','')
+    text=(m.get('text') or '').replace('\n',' ')
+    if len(text)>160: text=text[:157]+'...'
+    print(f"[{mid}] {role}: {text}")
+PY
+}
+
+cmd_status() {
+  ensure_dirs
+  local count
+  count="$(find "$INBOX_DIR" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l | tr -d ' ')"
+  echo "pending inbox: $count"
+  if [[ -f "$AGENTS_FILE" ]]; then
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("catalog synced:", d.get("syncedAt")); print("agents:", len(d.get("agents") or [])); print("active:", d.get("activeAgentId"))' "$AGENTS_FILE"
+  else
+    echo "catalog: missing"
+  fi
+  if [[ "$count" != "0" ]]; then
+    python3 - <<'PY'
+import json, pathlib
+inbox = pathlib.Path.home()/'.sand'/'inbox'
+for p in sorted(inbox.glob('*.json')):
+    d=json.loads(p.read_text())
+    prompt=(d.get('prompt') or '').replace('\n',' ')
+    if len(prompt)>70: prompt=prompt[:67]+'...'
+    print(f"  {d.get('id','?'):36}  to={str(d.get('agentId',''))[:8]}…  {d.get('op','send'):5}  {prompt}")
+PY
+  fi
+}
+
+queue_item() {
+  local prompt="$1"
+  local agent_id="$2"
+  local do_open="$3"
+  local reply_to="$4"
+  local op="$5"
+
+  ensure_dirs
+  local id ts file
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  file="$INBOX_DIR/${id}.json"
+  local prompt_json reply_json
+  prompt_json="$(printf '%s' "$prompt" | json_escape)"
+  reply_json="$(printf '%s' "$reply_to" | json_escape)"
+
+  cat >"$file" <<JSON
+{
+  "id": "$id",
+  "op": "$op",
+  "agentId": "$agent_id",
+  "prompt": $prompt_json,
+  "replyTo": $reply_json,
+  "createdAt": "$ts",
+  "source": "sand-cli",
+  "cwd": "$(pwd)",
+  "host": "$(hostname -s 2>/dev/null || hostname)"
+}
+JSON
+
+  echo "queued $op $id → ${agent_id:0:8}… (~1 min)"
+  echo "chat: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((a.get("name") for a in d.get("agents",[]) if a.get("id")==sys.argv[2]), sys.argv[2]))' "$AGENTS_FILE" "$agent_id" 2>/dev/null || echo "$agent_id")"
+  if [[ -n "$reply_to" ]]; then
+    echo "reply-to: $reply_to"
+  fi
+  if [[ "$do_open" == "1" ]]; then
+    open "$OPEN_URL" 2>/dev/null || open -a "Grok Bot" 2>/dev/null || true
+  fi
+}
+
+# ---- argv parse ----
+OP="send"
+TO_QUERY=""
+REPLY_TO=""
+DO_OPEN=0
+PROMPT=""
+FETCH_N=20
+MODE=""
+
+if [[ $# -eq 0 ]]; then usage; exit 2; fi
+
+# subcommands
+case "${1:-}" in
+  ls|list) cmd_ls; exit 0 ;;
+  status) cmd_status; exit 0 ;;
+  help|-h|--help) usage; exit 0 ;;
+  fetch)
+    shift
+    q="active"; n=20
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -n|--tail) n="$2"; shift 2 ;;
+        *) q="$1"; shift ;;
+      esac
+    done
+    cmd_fetch "$q" "$n"; exit 0 ;;
+  to)
+    shift
+    [[ $# -ge 2 ]] || { echo 'usage: sand to <name|id> "prompt"' >&2; exit 2; }
+    TO_QUERY="$1"; shift
+    PROMPT="$*"
+    AGENT_ID="$(resolve_agent "$TO_QUERY")"
+    queue_item "$PROMPT" "$AGENT_ID" 0 "" send
+    exit 0 ;;
+esac
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --status) cmd_status; exit 0 ;;
+    --ls|--list) cmd_ls; exit 0 ;;
+    --open) DO_OPEN=1; shift ;;
+    --to)
+      TO_QUERY="$2"; shift 2 ;;
+    --reply-to)
+      REPLY_TO="$2"; shift 2 ;;
+    --fetch)
+      shift
+      q="${1:-active}"; shift || true
+      cmd_fetch "$q" "$FETCH_N"; exit 0 ;;
+    -n|--tail)
+      FETCH_N="$2"; shift 2 ;;
+    -)
+      PROMPT="$(cat)"; shift ;;
+    --*)
+      echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *)
+      if [[ -n "$PROMPT" ]]; then PROMPT="$PROMPT $1"; else PROMPT="$1"; fi
+      shift ;;
+  esac
+done
+
+if [[ -z "$PROMPT" ]]; then
+  usage >&2
+  exit 2
+fi
+
+AGENT_ID="$(resolve_agent "${TO_QUERY:-active}")"
+queue_item "$PROMPT" "$AGENT_ID" "$DO_OPEN" "$REPLY_TO" send
